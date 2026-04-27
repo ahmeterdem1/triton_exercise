@@ -130,6 +130,46 @@ def _cross_entropy_kernel(
 
     tl.store(pointer=out_ptr + pid, value=lse - logit)
 
+@triton.jit
+def _scor_kernel(
+        ce_out_ptr,  # ce output
+        scor_out_ptr,  #  (N, C, C) where "N" is the num_threads
+        x_ptr,
+        x_t_ptr,
+        y_ptr,
+        random_index_ptr,
+        B,
+        C,
+        stride_xb,
+        stride_xt,
+        BLOCK_SIZE: tl.constexpr  # Should both encapsulate B and C
+):
+    pid = tl.program_id(axis=0)
+
+    row_start_index = pid * stride_xb
+    column_start_index = (pid % C) * stride_xt
+    offsets = tl.arange(start=0, end=BLOCK_SIZE)
+    mask = offsets < C
+    scor_mask = offsets < B
+
+    y = tl.load(pointer=y_ptr + pid)
+
+    x = tl.load(pointer=x_ptr + row_start_index + offsets, mask=mask, other=-float("inf"))
+    max_logit = tl.max(input=x, axis=0)
+    lse = max_logit + tl.log(tl.sum(input=tl.exp(x - max_logit), axis=0))
+
+    logit = tl.load(x_ptr + row_start_index + y)
+
+    tl.store(pointer=ce_out_ptr + pid, value=lse - logit)
+
+    # CE computation ended here, scor begins
+    scor_x = tl.load(pointer=x_t_ptr + column_start_index + offsets, mask=scor_mask, other=0.)
+    random_index = tl.load(pointer=random_index_ptr + pid)
+    scor_other_x = tl.load(x_t_ptr + random_index * stride_xt + offsets, mask=scor_mask, other=0.)
+
+    scor_value = tl.sum(scor_x * scor_other_x)
+    tl.store(pointer=scor_out_ptr + pid, value=scor_value * scor_value)
+
 
 @triton.autotune(
     configs=get_configs(),

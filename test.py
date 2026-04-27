@@ -5,64 +5,81 @@ import numpy as np
 
 # Import your custom cross entropy wrapper here
 # Assuming you placed it in src/wrapper/ewise.py
-from src.wrapper.ewise import cross_entropy
+from src.wrapper.ewise import cross_entropy, scor
+
+import torch
+import torch.nn.functional as F
 
 
-def test_cross_entropy():
-    # Set seed for reproducibility
+def classic_scor(x: torch.Tensor,
+                 y: torch.Tensor,
+                 random_indexes: torch.Tensor,
+                 alpha: float = 1e-04):
+    B, C = x.shape
+
+    # 1. CROSS ENTROPY
+    ce_loss = F.cross_entropy(x, y, reduction='mean')
+
+    # 2. SCOR COMPUTATION
+    # Create the column indices for the first vector (pid % C)
+    safe_col_indexes = torch.arange(B, device=x.device) % C
+
+    # Extract the columns. This creates two (B, B) matrices where
+    # each column 'i' is the column vector we want to dot product.
+    cols1 = x[:, safe_col_indexes]
+    cols2 = x[:, random_indexes]
+
+    # Element-wise multiply and sum along the row dimension (dim=0)
+    # This gives us a 1D tensor of shape (B,) containing the dot products
+    dot_products = torch.sum(cols1 * cols2, dim=0)
+
+    # Square the dot products
+    scor_output = dot_products ** 2
+
+    # Final aggregation matching your wrapper
+    scor_loss = alpha * torch.sqrt(torch.sum(scor_output))
+
+    return ce_loss + scor_loss
+
+
+def test_scor():
     torch.manual_seed(42)
 
-    # Define dimensions (LLM Scale)
-    B = 4096  # Batch size
-    C = 32000  # Number of classes (Vocabulary size)
+    # Use 4096 x 4096 for a fair test (fits in BLOCK_SIZE safely)
+    B, C = 4096, 4096
+    print(f"Testing SCOR with B={B}, C={C}")
 
-    print(f"Testing Cross Entropy with Batch Size (B)={B}, Classes (C)={C}")
-
-    # Create random logits and random target indices on the GPU
-    # Multiply by 5 to give the logits a realistic pre-softmax spread
-    x = torch.randn(B, C, device="cuda", dtype=torch.float32) * 5.0
+    # Generate data
+    x = torch.randn(B, C, device="cuda", dtype=torch.float32)
     y = torch.randint(0, C, (B,), device="cuda", dtype=torch.int64)
+    random_indexes = torch.randint(0, C, (B,), device="cuda", dtype=torch.int64)
 
     # ==========================================
     # 1. CORRECTNESS TEST
     # ==========================================
     print("\n--- Correctness Test ---")
 
-    # PyTorch native cross entropy (Unreduced to match Triton's [B] output)
-    torch_loss = F.cross_entropy(x, y, reduction="mean")
+    torch_loss = classic_scor(x, y, random_indexes)
+    triton_loss = scor(x, y, random_indexes)
 
-    # Custom Triton cross entropy
-    triton_loss = cross_entropy(x, y)
+    diff = abs((torch_loss - triton_loss).item())
 
-    # Calculate the maximum absolute difference
-    max_error = torch.max(torch.abs(torch_loss - triton_loss)).item()
-    print(f"Max absolute error between Torch and Triton: {max_error:.6f}")
+    print(f"PyTorch Loss: {torch_loss.item():.6f}")
+    print(f"Triton Loss:  {triton_loss.item():.6f}")
+    print(f"Absolute Difference: {diff:.6f}")
 
-    # Check if the error is within acceptable floating point tolerance
-    # (CE involves exp() and log(), so small floating point drifts are normal)
-    if max_error < 1e-4:
+    if diff < 1e-4:
         print("✅ Correctness Test Passed!")
     else:
-        print("❌ Correctness Test Failed! Max error is too high.")
+        print("❌ Correctness Test Failed!")
 
     # ==========================================
     # 2. SPEED BENCHMARK
     # ==========================================
     print("\n--- Speed Benchmark ---")
 
-    # We use triton.testing.do_bench to handle warmup and synchronization automatically
-
-    ms_torch = triton.testing.do_bench(
-        lambda: F.cross_entropy(x, y, reduction='mean'),
-        warmup=20,
-        rep=100
-    )
-
-    ms_triton = triton.testing.do_bench(
-        lambda: cross_entropy(x, y),
-        warmup=20,
-        rep=100
-    )
+    ms_torch = triton.testing.do_bench(lambda: classic_scor(x, y, random_indexes))
+    ms_triton = triton.testing.do_bench(lambda: scor(x, y, random_indexes))
 
     print(f"PyTorch Execution Time: {ms_torch:.4f} ms")
     print(f"Triton Execution Time:  {ms_triton:.4f} ms")
@@ -74,6 +91,5 @@ def test_cross_entropy():
         print(f"🔹 PyTorch is {ms_triton / ms_torch:.2f}x FASTER than Triton.")
     print("=" * 40)
 
-
 if __name__ == "__main__":
-    test_cross_entropy()
+    test_scor()
